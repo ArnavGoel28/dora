@@ -1982,16 +1982,18 @@ impl EventStream {
         // the longest representable wait instead of aborting the process. See
         // `representable_wait_deadline`.
         let deadline = representable_wait_deadline(timeout);
+        // One timer for the whole wait: creating one per event wakes the timer
+        // thread each time, which dominates the cost of passing over a backlog.
+        let mut timer = Delay::new(deadline.saturating_duration_since(Instant::now()));
         loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
+            if Instant::now() >= deadline {
                 return Err(PatternError::Timeout);
             }
             // Pump the stream via `recv_from_stream`, NOT `recv_async`: the
             // latter drains `pending_passthrough` first, which would re-hand us
             // the very events we buffer below and livelock the loop (see
             // `recv_from_stream`'s docs).
-            let event = match select(Delay::new(remaining), pin!(self.recv_from_stream())).await {
+            let event = match select(&mut timer, pin!(self.recv_from_stream())).await {
                 Either::Left((_elapsed, _)) => return Err(PatternError::Timeout),
                 // A `Stop` does not end the wait by itself: the scheduler hands
                 // it out ahead of any input queued with it, so the reply may
