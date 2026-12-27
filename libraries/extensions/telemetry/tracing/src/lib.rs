@@ -485,25 +485,47 @@ mod tests {
         stdout_filter, subscriber_builder,
     };
     use std::path::Path;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use tracing::Level;
     use tracing::level_filters::LevelFilter;
-    use tracing_subscriber::{filter::FilterExt, layer::SubscriberExt};
+    use tracing_subscriber::{
+        filter::FilterExt,
+        layer::{Context, SubscriberExt},
+    };
 
     /// Whether `target` at `level` passes `with_stdout("info", _)`'s filter
-    /// with `RUST_LOG` set to `env_log`. A macro because `tracing::enabled!`
+    /// with `RUST_LOG` set to `env_log`. A macro because `tracing::event!`
     /// needs a literal target.
+    ///
+    /// Emits an event and checks that it arrives. `tracing::enabled!` can
+    /// return `true` for a target the filter disables while another test's
+    /// subscriber is alive: `Registry::enabled` does not look at a single
+    /// layer's filter, only the callsite interest shared by all subscribers.
     macro_rules! stdout_enabled {
         ($env_log:expr, $target:literal, $level:expr) => {{
             let env_log: &str = $env_log;
             let filter = EnvFilter::builder()
                 .parse_lossy(env_log)
                 .or(stdout_filter("info", env_log));
+            let arrived = Arc::new(AtomicBool::new(false));
             let subscriber = tracing_subscriber::Registry::default()
-                .with(tracing_subscriber::layer::Identity::new().with_filter(filter));
+                .with(EventArrived(arrived.clone()).with_filter(filter));
             tracing::subscriber::with_default(subscriber, || {
-                tracing::enabled!(target: $target, $level)
-            })
+                tracing::event!(target: $target, $level, "probe")
+            });
+            arrived.load(Ordering::Relaxed)
         }};
+    }
+
+    struct EventArrived(Arc<AtomicBool>);
+
+    impl<S: tracing::Subscriber> Layer<S> for EventArrived {
+        fn on_event(&self, _: &tracing::Event<'_>, _: Context<'_, S>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
     }
 
     #[test]
