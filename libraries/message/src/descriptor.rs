@@ -2252,13 +2252,7 @@ fn expand_env_value<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D
 
 /// Expand `$MODULE_DIR` / `${MODULE_DIR}` and unescape `$$`, leaving every
 /// other `$VAR` / `${VAR}` / `${VAR:-default}` reference unchanged.
-///
-/// Matches shellexpand token rules so a later host-side expansion sees
-/// the same references the coordinator received.
 fn expand_module_dir_only(raw: &str) -> String {
-    if !raw.contains('$') {
-        return raw.to_owned();
-    }
     let module_dir =
         MODULE_DIR.with_borrow(|dir| dir.clone().or_else(|| std::env::var("MODULE_DIR").ok()));
     let mut result = String::with_capacity(raw.len());
@@ -2266,57 +2260,39 @@ fn expand_module_dir_only(raw: &str) -> String {
     while let Some(idx) = rest.find('$') {
         result.push_str(&rest[..idx]);
         rest = &rest[idx..];
-        let next = rest[1..].chars().next();
-        if next == Some('{') {
-            if let Some(close) = rest.find('}') {
-                let inner = &rest[2..close];
-                let name = match inner.find(":-") {
-                    Some(split) if split != 0 => &inner[..split],
-                    _ => inner,
-                };
-                if name == "MODULE_DIR"
-                    && let Some(dir) = module_dir.as_deref()
-                {
-                    result.push_str(dir);
-                } else {
-                    result.push_str(&rest[..=close]);
-                }
-                rest = &rest[close + 1..];
-            } else {
-                let take = rest.len().min(2);
-                result.push_str(&rest[..take]);
-                rest = &rest[take..];
-            }
-        } else if next.is_some_and(is_env_var_name_char) {
-            let name_end = rest[1..]
-                .char_indices()
-                .find(|(_, c)| !is_env_var_name_char(*c))
-                .map(|(i, _)| 1 + i)
-                .unwrap_or(rest.len());
-            let name = &rest[1..name_end];
-            if name == "MODULE_DIR"
-                && let Some(dir) = module_dir.as_deref()
-            {
-                result.push_str(dir);
-            } else {
-                result.push_str(&rest[..name_end]);
-            }
-            rest = &rest[name_end..];
+        if let Some(after) = rest.strip_prefix("$$") {
+            result.push('$');
+            rest = after;
+        } else if let Some(dir) = module_dir.as_deref()
+            && let Some(after) = module_dir_reference(rest)
+        {
+            result.push_str(dir);
+            rest = after;
         } else {
             result.push('$');
-            rest = if next == Some('$') {
-                &rest[2..]
-            } else {
-                &rest[1..]
-            };
+            rest = &rest[1..];
         }
     }
     result.push_str(rest);
     result
 }
 
-fn is_env_var_name_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+/// Remainder after a `MODULE_DIR` reference at the start of `rest`, if any.
+fn module_dir_reference(rest: &str) -> Option<&str> {
+    if let Some(after) = rest.strip_prefix("$MODULE_DIR")
+        && !after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return Some(after);
+    }
+    let braced = rest.strip_prefix("${MODULE_DIR")?;
+    if let Some(after) = braced.strip_prefix('}') {
+        return Some(after);
+    }
+    let default = braced.strip_prefix(":-")?;
+    Some(&default[default.find('}')? + 1..])
 }
 
 impl<'de> Deserialize<'de> for EnvValue {
@@ -2928,6 +2904,7 @@ mod tests {
             env: BTreeMap<String, EnvValue>,
         }
         let yaml = b"env:\n  DIR: \"$MODULE_DIR/cfg\"\n  DIR_BRACED: \"${MODULE_DIR}/cfg\"\n  \
+                     DIR_DEFAULT: \"${MODULE_DIR:-/fallback}\"\n  \
                      ADJACENT: \"$MODULE_DIR_SUFFIX\"\n  LITERAL: \"$$MODULE_DIR\"\n";
         let decoded: EnvHolder = with_module_dir_only_env_expansion(|| {
             deserialize_module_yaml(yaml, "/modules/worker").unwrap()
@@ -2937,6 +2914,10 @@ mod tests {
         assert_eq!(
             env["DIR_BRACED"],
             EnvValue::String("/modules/worker/cfg".into())
+        );
+        assert_eq!(
+            env["DIR_DEFAULT"],
+            EnvValue::String("/modules/worker".into())
         );
         assert_eq!(
             env["ADJACENT"],
