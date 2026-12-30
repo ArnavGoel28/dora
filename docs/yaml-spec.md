@@ -333,7 +333,7 @@ env:
     __dora_env: HOST_VAR   # read from host environment at runtime
 ```
 
-Environment variables apply to both `build` commands and node execution. Values support `$VAR` / `${VAR}` / `${VAR:-default}` expansion syntax. Expansion applies only to `env:` — not to `config:`. Expansion happens once, against the environment of the `dora` CLI that reads the file. Write `$$` for a literal `$` (`PASSWORD: p$$ssw0rd`). A value whose expansion contains `$` (say `HOST_VAR='a$b'`) reaches the node unchanged. The coordinator and daemon do not expand it again. Coordinators from dora releases before this change still expand it one more time, against their own environment.
+Environment variables apply to both `build` commands and node execution. Values support `$VAR` / `${VAR}` / `${VAR:-default}` expansion syntax. Expansion applies only to `env:` — not to `config:`. Expansion happens once, against the environment of the `dora` CLI that reads the file. Write `$$` for a literal `$` (`PASSWORD: p$$ssw0rd`). A value whose expansion contains `$` (say `HOST_VAR='a$b'`) reaches the node unchanged. The coordinator and daemon do not expand it again. A descriptor submitted to the coordinator with `${VAR}` still unexpanded is not resolved against the coordinator process environment; only `$MODULE_DIR` is expanded there. Coordinators from dora releases before this change still expand it one more time, against their own environment.
 
 Some names are reserved and are dropped (with a warning in the daemon log) when set on a node:
 

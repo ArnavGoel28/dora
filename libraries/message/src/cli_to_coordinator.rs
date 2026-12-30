@@ -500,7 +500,14 @@ impl ControlRequest {
     /// conflicting values are request errors; the coordinator's normal
     /// descriptor validation checks the names and node kinds before building or
     /// starting anything.
-    pub fn from_wire_value(mut value: serde_json::Value) -> Result<Self, serde_json::Error> {
+    pub fn from_wire_value(value: serde_json::Value) -> Result<Self, serde_json::Error> {
+        // Wire descriptors must not resolve `$VAR` against the coordinator
+        // process environment (#4824). `MODULE_DIR` still expands, and `$$`
+        // still unescapes so CLI-encoded values round-trip (#3947).
+        crate::descriptor::with_module_dir_only_env_expansion(|| Self::from_wire_value_inner(value))
+    }
+
+    fn from_wire_value_inner(mut value: serde_json::Value) -> Result<Self, serde_json::Error> {
         let mut path_fallbacks_raw = None;
         let mut user_configs_raw = None;
         let mut single_user_config_raw = None;
@@ -866,5 +873,45 @@ mod path_fallback_tests {
         let mut add_conflict = add.to_wire_value().unwrap();
         add_conflict["AddNode"]["node"]["config"] = serde_json::json!({"rate": 20});
         assert!(ControlRequest::from_wire_value(add_conflict).is_err());
+    }
+
+    /// A Start request that still carries `${VAR}` must not pick up the
+    /// coordinator process environment (#4824).
+    #[test]
+    fn from_wire_value_does_not_expand_host_env() {
+        const SECRET: &str = "DORA_ISSUE_4824_WIRE_SECRET";
+        // SAFETY: unique to this test; restored before return.
+        unsafe {
+            std::env::set_var(SECRET, "coordinator-host-secret");
+        }
+        let wire = serde_json::json!({
+            "Start": {
+                "build_id": null,
+                "session_id": Uuid::nil(),
+                "dataflow": {
+                    "nodes": [{
+                        "id": "n",
+                        "path": "x",
+                        "env": { "TOKEN": format!("${{{SECRET}}}") }
+                    }]
+                },
+                "name": null,
+                "local_working_dir": null,
+                "uv": false,
+                "write_events_to": null
+            }
+        });
+        let decoded = ControlRequest::from_wire_value(wire).unwrap();
+        let ControlRequest::Start { dataflow, .. } = decoded else {
+            panic!("expected Start");
+        };
+        assert_eq!(
+            dataflow.nodes[0].env.as_ref().unwrap()["TOKEN"],
+            EnvValue::String(format!("${{{SECRET}}}"))
+        );
+        // SAFETY: restores the unique var this test set above.
+        unsafe {
+            std::env::remove_var(SECRET);
+        }
     }
 }

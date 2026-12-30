@@ -749,7 +749,10 @@ pub(crate) fn restore_persisted_descriptor(
     record: &DataflowRecord,
 ) -> eyre::Result<dora_message::descriptor::Descriptor> {
     let mut descriptor: dora_message::descriptor::Descriptor =
-        serde_json::from_str(&record.descriptor_json).map_err(|e| {
+        dora_message::descriptor::with_module_dir_only_env_expansion(|| {
+            serde_json::from_str(&record.descriptor_json)
+        })
+        .map_err(|e| {
             eyre::eyre!(
                 "failed to parse persisted descriptor for `{}`: {e}",
                 record.uuid
@@ -1607,5 +1610,43 @@ mod zenoh_endpoint_registry_tests {
             .as_ref()
             .expect("active node config must still be restored");
         assert_eq!(cfg.to_yaml_text().unwrap(), "rate_hz: 50\n");
+    }
+
+    /// Recovered descriptors must not resolve `${VAR}` against the coordinator
+    /// process environment (#4824).
+    #[test]
+    fn restore_persisted_descriptor_does_not_expand_host_env() {
+        const SECRET: &str = "DORA_ISSUE_4824_STORE_SECRET";
+        // SAFETY: unique to this test; restored before return.
+        unsafe {
+            std::env::set_var(SECRET, "must-not-leak-from-store");
+        }
+        let record = DataflowRecord {
+            uuid: Uuid::new_v4(),
+            name: Some("env-restore".into()),
+            descriptor_json: format!(
+                r#"{{"nodes":[{{"id":"active","path":"./active","env":{{"TOKEN":"${{{SECRET}}}"}}}}]}}"#
+            ),
+            user_configs_yaml: BTreeMap::new(),
+            status: dora_coordinator_store::DataflowStatus::Running,
+            daemon_ids: Vec::new(),
+            node_to_daemon: BTreeMap::new(),
+            uv: false,
+            ready_barrier_released: false,
+            barrier_exited_before_subscribe: Vec::new(),
+            generation: 1,
+            created_at: 100,
+            updated_at: 200,
+        };
+
+        let restored = restore_persisted_descriptor(&record).expect("restore");
+        assert_eq!(
+            restored.nodes[0].env.as_ref().unwrap()["TOKEN"].to_string(),
+            format!("${{{SECRET}}}")
+        );
+        // SAFETY: restores the unique var this test set above.
+        unsafe {
+            std::env::remove_var(SECRET);
+        }
     }
 }

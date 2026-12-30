@@ -7,6 +7,7 @@ use crate::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::PathBuf,
@@ -2185,6 +2186,30 @@ fn unescape_json_env_map(env: &mut serde_json::Value) {
 
 thread_local! {
     static MODULE_DIR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// When `false`, [`expand_env_value`] expands only `MODULE_DIR` and still
+    /// unescapes `$$`. Coordinator wire and store decode use this so a
+    /// descriptor submitted with `${VAR}` is not resolved against the
+    /// coordinator process environment (#4824).
+    static EXPAND_HOST_ENV: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Run `f` with host `$VAR` / `${VAR}` expansion disabled.
+///
+/// `MODULE_DIR` still expands (from the module-decode context, or from the
+/// process environment when that context is unset), and `$$` still unescapes
+/// to `$`. Other references are left as written so the CLI or daemon can
+/// resolve them. Nested calls restore the previous mode on return, including
+/// during unwinding.
+#[doc(hidden)]
+pub fn with_module_dir_only_env_expansion<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXPAND_HOST_ENV.set(self.0);
+        }
+    }
+    let _restore = Restore(EXPAND_HOST_ENV.replace(false));
+    f()
 }
 
 /// Decode a module from the original YAML, resolving `$MODULE_DIR` in its
@@ -2208,6 +2233,9 @@ pub fn deserialize_module_yaml<'de, T: Deserialize<'de>>(
 
 fn expand_env_value<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
     let raw = String::deserialize(de)?;
+    if !EXPAND_HOST_ENV.get() {
+        return Ok(expand_module_dir_only(&raw));
+    }
     MODULE_DIR.with_borrow(|dir| {
         shellexpand::env_with_context(&raw, |name| {
             if name == "MODULE_DIR"
@@ -2220,6 +2248,75 @@ fn expand_env_value<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D
         .map(|value| value.into_owned())
         .map_err(serde::de::Error::custom)
     })
+}
+
+/// Expand `$MODULE_DIR` / `${MODULE_DIR}` and unescape `$$`, leaving every
+/// other `$VAR` / `${VAR}` / `${VAR:-default}` reference unchanged.
+///
+/// Matches shellexpand token rules so a later host-side expansion sees
+/// the same references the coordinator received.
+fn expand_module_dir_only(raw: &str) -> String {
+    if !raw.contains('$') {
+        return raw.to_owned();
+    }
+    let module_dir =
+        MODULE_DIR.with_borrow(|dir| dir.clone().or_else(|| std::env::var("MODULE_DIR").ok()));
+    let mut result = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find('$') {
+        result.push_str(&rest[..idx]);
+        rest = &rest[idx..];
+        let next = rest[1..].chars().next();
+        if next == Some('{') {
+            if let Some(close) = rest.find('}') {
+                let inner = &rest[2..close];
+                let name = match inner.find(":-") {
+                    Some(split) if split != 0 => &inner[..split],
+                    _ => inner,
+                };
+                if name == "MODULE_DIR"
+                    && let Some(dir) = module_dir.as_deref()
+                {
+                    result.push_str(dir);
+                } else {
+                    result.push_str(&rest[..=close]);
+                }
+                rest = &rest[close + 1..];
+            } else {
+                let take = rest.len().min(2);
+                result.push_str(&rest[..take]);
+                rest = &rest[take..];
+            }
+        } else if next.is_some_and(is_env_var_name_char) {
+            let name_end = rest[1..]
+                .char_indices()
+                .find(|(_, c)| !is_env_var_name_char(*c))
+                .map(|(i, _)| 1 + i)
+                .unwrap_or(rest.len());
+            let name = &rest[1..name_end];
+            if name == "MODULE_DIR"
+                && let Some(dir) = module_dir.as_deref()
+            {
+                result.push_str(dir);
+            } else {
+                result.push_str(&rest[..name_end]);
+            }
+            rest = &rest[name_end..];
+        } else {
+            result.push('$');
+            rest = if next == Some('$') {
+                &rest[2..]
+            } else {
+                &rest[1..]
+            };
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn is_env_var_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 impl<'de> Deserialize<'de> for EnvValue {
@@ -2745,6 +2842,151 @@ mod tests {
         let yaml = serde_yaml::to_string(&current).unwrap();
         let reread: Descriptor = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(reread.env.as_ref(), Some(&expected), "YAML\n{yaml}");
+    }
+
+    /// Coordinator wire decode must not resolve `${VAR}` against the
+    /// coordinator process environment (#4824). `MODULE_DIR` still expands,
+    /// `$$` still unescapes, and a later default decode (daemon) still
+    /// expands remaining references.
+    #[test]
+    fn coordinator_decode_expands_only_module_dir() {
+        const SECRET: &str = "DORA_ISSUE_4824_COORDINATOR_SECRET";
+        const PRESENT: &str = "DORA_ISSUE_4824_PRESENT_VAR";
+        // SAFETY: these names are unique to this test; no other test reads
+        // them. The values are restored before the test returns.
+        unsafe {
+            std::env::set_var(SECRET, "leaked-from-coordinator");
+            std::env::set_var(PRESENT, "from-host");
+        }
+
+        let yaml = format!(
+            "env:\n  SECRET: \"${{{SECRET}}}\"\n  PRESENT: \"${PRESENT}\"\n  \
+             BOTH: \"${PRESENT}/${{{SECRET}}}\"\n  DEFAULT: \"${{{SECRET}:-fallback}}\"\n  \
+             PLAIN: hello\n  LITERAL: \"p$$ss\"\n  ESCAPED: \"$${{{SECRET}}}\"\n\
+             nodes: []\n"
+        );
+
+        let default: Descriptor = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(
+            default.env.as_ref().unwrap()["SECRET"],
+            EnvValue::String("leaked-from-coordinator".into())
+        );
+
+        let coordinator: Descriptor =
+            with_module_dir_only_env_expansion(|| serde_yaml::from_str(&yaml).unwrap());
+        let env = coordinator.env.as_ref().unwrap();
+        assert_eq!(
+            env["SECRET"],
+            EnvValue::String(format!("${{{SECRET}}}")),
+            "coordinator decode must leave ${{VAR}} unexpanded"
+        );
+        assert_eq!(env["PRESENT"], EnvValue::String(format!("${PRESENT}")));
+        assert_eq!(
+            env["BOTH"],
+            EnvValue::String(format!("${PRESENT}/${{{SECRET}}}"))
+        );
+        assert_eq!(
+            env["DEFAULT"],
+            EnvValue::String(format!("${{{SECRET}:-fallback}}"))
+        );
+        assert_eq!(env["PLAIN"], EnvValue::String("hello".into()));
+        assert_eq!(env["LITERAL"], EnvValue::String("p$ss".into()));
+        assert_eq!(
+            env["ESCAPED"],
+            EnvValue::String(format!("${{{SECRET}}}")),
+            "$$ must still unescape on coordinator decode"
+        );
+
+        // Missing vars stay as written instead of failing the decode.
+        let missing: EnvValue = with_module_dir_only_env_expansion(|| {
+            serde_yaml::from_str("\"${DORA_ISSUE_4824_UNSET_VAR}\"").unwrap()
+        });
+        assert_eq!(
+            missing,
+            EnvValue::String("${DORA_ISSUE_4824_UNSET_VAR}".into())
+        );
+        assert!(serde_yaml::from_str::<EnvValue>("\"$DORA_ISSUE_4824_UNSET_VAR\"").is_err());
+
+        // Daemon / CLI default decode still expands host vars.
+        let daemon: EnvValue = serde_yaml::from_str(&format!("\"${PRESENT}\"")).unwrap();
+        assert_eq!(daemon, EnvValue::String("from-host".into()));
+
+        // SAFETY: restores the unique vars this test set above.
+        unsafe {
+            std::env::remove_var(SECRET);
+            std::env::remove_var(PRESENT);
+        }
+    }
+
+    /// Coordinator-mode decode still expands `$MODULE_DIR` from the module
+    /// directory context, including braced form, and does not treat a longer
+    /// name as `MODULE_DIR`.
+    #[test]
+    fn coordinator_decode_still_expands_module_dir() {
+        #[derive(Deserialize)]
+        struct EnvHolder {
+            env: BTreeMap<String, EnvValue>,
+        }
+        let yaml = b"env:\n  DIR: \"$MODULE_DIR/cfg\"\n  DIR_BRACED: \"${MODULE_DIR}/cfg\"\n  \
+                     ADJACENT: \"$MODULE_DIR_SUFFIX\"\n  LITERAL: \"$$MODULE_DIR\"\n";
+        let decoded: EnvHolder = with_module_dir_only_env_expansion(|| {
+            deserialize_module_yaml(yaml, "/modules/worker").unwrap()
+        });
+        let env = &decoded.env;
+        assert_eq!(env["DIR"], EnvValue::String("/modules/worker/cfg".into()));
+        assert_eq!(
+            env["DIR_BRACED"],
+            EnvValue::String("/modules/worker/cfg".into())
+        );
+        assert_eq!(
+            env["ADJACENT"],
+            EnvValue::String("$MODULE_DIR_SUFFIX".into())
+        );
+        assert_eq!(env["LITERAL"], EnvValue::String("$MODULE_DIR".into()));
+    }
+
+    /// `$$` escaping (#3947) must survive CLI -> coordinator -> daemon hops
+    /// when the coordinator decode expands only `MODULE_DIR`.
+    #[test]
+    fn dollar_escape_round_trips_across_coordinator_and_daemon_hops() {
+        let yaml = "env:\n  X: $${DORA_TEST_ENV_VALUE_UNSET_VAR}\n  \
+                    PW: p$$ssw0rd\n  TAIL: cost$$\nnodes:\n  - id: n\n    path: x\n    \
+                    env:\n      NODE_PW: a$$b\n";
+        let cli: Descriptor = serde_yaml::from_str(yaml).unwrap();
+        let expected_env = BTreeMap::from([
+            (
+                "X".to_string(),
+                EnvValue::String("${DORA_TEST_ENV_VALUE_UNSET_VAR}".into()),
+            ),
+            ("PW".to_string(), EnvValue::String("p$ssw0rd".into())),
+            ("TAIL".to_string(), EnvValue::String("cost$".into())),
+        ]);
+        assert_eq!(cli.env.as_ref(), Some(&expected_env));
+        assert_eq!(
+            cli.nodes[0].env.as_ref().unwrap()["NODE_PW"],
+            EnvValue::String("a$b".into())
+        );
+
+        // CLI serializes with `$` written as `$$`. Coordinator wire decode
+        // must restore the CLI values without expanding them again.
+        let wire = serde_json::to_value(&cli).unwrap();
+        assert_eq!(wire["env"]["PW"], "p$$ssw0rd");
+        let coordinator: Descriptor =
+            with_module_dir_only_env_expansion(|| serde_json::from_value(wire.clone()).unwrap());
+        assert_eq!(coordinator.env.as_ref(), Some(&expected_env));
+        assert_eq!(
+            coordinator.nodes[0].env.as_ref().unwrap()["NODE_PW"],
+            EnvValue::String("a$b".into())
+        );
+
+        // Coordinator -> daemon hop: serialize again, daemon default-decodes.
+        let daemon_wire = serde_json::to_string(&coordinator).unwrap();
+        let daemon: Descriptor = serde_json::from_str(&daemon_wire).unwrap();
+        assert_eq!(daemon.env.as_ref(), Some(&expected_env));
+        assert_eq!(
+            daemon.nodes[0].env.as_ref().unwrap()["NODE_PW"],
+            EnvValue::String("a$b".into())
+        );
     }
 
     /// Strings without `$` and typed values keep the plain encoding, so the

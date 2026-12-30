@@ -9289,6 +9289,209 @@ async fn dataflow_info_leaves_out_user_config() {
     );
 }
 
+/// Regression for #4824: a descriptor submitted with `${VAR}` must come back
+/// unexpanded from `ControlRequest::Info`, even when that variable is set in
+/// the coordinator process environment.
+#[tokio::test]
+async fn dataflow_info_returns_unexpanded_env_from_wire_start() {
+    const SECRET: &str = "DORA_ISSUE_4824_INFO_SECRET";
+    // SAFETY: unique to this test; restored before return.
+    unsafe {
+        std::env::set_var(SECRET, "must-not-leak");
+    }
+
+    let wire = serde_json::json!({
+        "Start": {
+            "build_id": null,
+            "session_id": Uuid::nil(),
+            "dataflow": {
+                "nodes": [{
+                    "id": "sender",
+                    "path": "sender",
+                    "outputs": ["message"],
+                    "env": {
+                        "TOKEN": format!("${{{SECRET}}}"),
+                        "PW": "p$$ss"
+                    }
+                }]
+            },
+            "name": null,
+            "local_working_dir": null,
+            "uv": false,
+            "write_events_to": null
+        }
+    });
+    let decoded = dora_message::cli_to_coordinator::ControlRequest::from_wire_value(wire)
+        .expect("wire Start must decode");
+    let dora_message::cli_to_coordinator::ControlRequest::Start { dataflow, .. } = decoded else {
+        panic!("expected Start");
+    };
+    assert_eq!(
+        dataflow.nodes[0].env.as_ref().unwrap()["TOKEN"].to_string(),
+        format!("${{{SECRET}}}"),
+        "from_wire_value must not expand against the coordinator env"
+    );
+
+    let dataflow_id = DataflowId::from(Uuid::new_v4());
+    let daemon_id = DaemonId::new(Some("m1".to_string()));
+    let mut df = test_running_dataflow(dataflow_id, daemon_id, "sender".to_string().into());
+    df.descriptor = dataflow;
+
+    let mut coordinator = test_coordinator(
+        HashMap::from([(dataflow_id, df)]),
+        DaemonConnections::default(),
+        Arc::new(InMemoryStore::new()),
+    );
+
+    let (reply_sender, reply) = tokio::sync::oneshot::channel();
+    coordinator
+        .handle_control_event(ControlEvent::IncomingRequest {
+            request: Box::new(dora_message::cli_to_coordinator::ControlRequest::Info {
+                dataflow_uuid: dataflow_id,
+            }),
+            reply_sender,
+        })
+        .await
+        .unwrap();
+    let ControlRequestReply::DataflowInfo { descriptor, .. } = reply.await.unwrap().unwrap() else {
+        panic!("expected a DataflowInfo reply");
+    };
+    let env = descriptor.nodes[0].env.as_ref().unwrap();
+    assert_eq!(env["TOKEN"].to_string(), format!("${{{SECRET}}}"));
+    assert_eq!(env["PW"].to_string(), "p$ss");
+    assert_ne!(env["TOKEN"].to_string(), "must-not-leak");
+
+    // SAFETY: restores the unique var this test set above.
+    unsafe {
+        std::env::remove_var(SECRET);
+    }
+}
+
+/// Start over the control path, spawn on a mock daemon, then Info: `${VAR}`
+/// stays unexpanded on the coordinator and on the descriptor forwarded to the
+/// daemon, while `$$` still round-trips (#4824, #3947).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn start_forwards_unexpanded_env_to_daemon_and_info() {
+    const SECRET: &str = "DORA_ISSUE_4824_SPAWN_SECRET";
+    // SAFETY: unique to this test; restored before return.
+    unsafe {
+        std::env::set_var(SECRET, "must-not-leak-on-spawn");
+    }
+
+    let daemon_id = DaemonId::new(None);
+    let spawns = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let pending: Arc<tokio::sync::Mutex<HashMap<Uuid, tokio::sync::oneshot::Sender<String>>>> =
+        Default::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(8);
+    let conn = crate::state::DaemonConnection::new(tx, pending.clone(), BTreeMap::new());
+    let spawns_task = spawns.clone();
+    tokio::spawn(async move {
+        #[derive(serde::Deserialize)]
+        struct OutboundRaw {
+            id: Uuid,
+            params: Timestamped<DaemonCoordinatorEvent>,
+        }
+        while let Some(outbound) = rx.recv().await {
+            let outbound: OutboundRaw = serde_json::from_str(&outbound).unwrap();
+            let reply = match outbound.params.inner {
+                DaemonCoordinatorEvent::Spawn(spawn) => {
+                    spawns_task.lock().await.push(spawn.dataflow_descriptor);
+                    DaemonCoordinatorReply::TriggerSpawnResult(Ok(()))
+                }
+                other => panic!("unexpected event: {other:?}"),
+            };
+            if let Some(sender) = pending.lock().await.remove(&outbound.id) {
+                let _ = sender.send(serde_json::to_string(&reply).unwrap());
+            }
+        }
+    });
+    let mut daemon_connections = DaemonConnections::default();
+    daemon_connections.add(daemon_id, conn);
+
+    let wire = serde_json::json!({
+        "Start": {
+            "build_id": null,
+            "session_id": Uuid::nil(),
+            "dataflow": {
+                "nodes": [{
+                    "id": "sender",
+                    "path": "sender",
+                    "outputs": ["message"],
+                    "env": {
+                        "TOKEN": format!("${{{SECRET}}}"),
+                        "PW": "p$$ss"
+                    }
+                }]
+            },
+            "name": "env-start",
+            "local_working_dir": null,
+            "uv": false,
+            "write_events_to": null
+        }
+    });
+    let request = dora_message::cli_to_coordinator::ControlRequest::from_wire_value(wire)
+        .expect("wire Start must decode");
+
+    let mut coordinator = test_coordinator(
+        HashMap::new(),
+        daemon_connections,
+        Arc::new(InMemoryStore::new()),
+    );
+    let (reply_sender, reply) = tokio::sync::oneshot::channel();
+    coordinator
+        .handle_control_event(ControlEvent::IncomingRequest {
+            request: Box::new(request),
+            reply_sender,
+        })
+        .await
+        .unwrap();
+    let ControlRequestReply::DataflowStartTriggered { uuid } = reply.await.unwrap().unwrap() else {
+        panic!("expected DataflowStartTriggered");
+    };
+
+    let spawn_descriptor = {
+        let recorded = spawns.lock().await;
+        recorded
+            .first()
+            .cloned()
+            .expect("daemon must receive Spawn")
+    };
+    let spawn_env = spawn_descriptor.nodes[0].env.as_ref().unwrap();
+    assert_eq!(spawn_env["TOKEN"].to_string(), format!("${{{SECRET}}}"));
+    assert_eq!(spawn_env["PW"].to_string(), "p$ss");
+
+    // Daemon default-decode of the coordinator hop: `$$` restores `$`, and
+    // `${VAR}` stays unexpanded because the coordinator re-escaped it.
+    let daemon_view: Descriptor =
+        serde_json::from_value(serde_json::to_value(&spawn_descriptor).unwrap()).unwrap();
+    let daemon_env = daemon_view.nodes[0].env.as_ref().unwrap();
+    assert_eq!(daemon_env["TOKEN"].to_string(), format!("${{{SECRET}}}"));
+    assert_eq!(daemon_env["PW"].to_string(), "p$ss");
+
+    let (info_tx, info_rx) = tokio::sync::oneshot::channel();
+    coordinator
+        .handle_control_event(ControlEvent::IncomingRequest {
+            request: Box::new(dora_message::cli_to_coordinator::ControlRequest::Info {
+                dataflow_uuid: uuid,
+            }),
+            reply_sender: info_tx,
+        })
+        .await
+        .unwrap();
+    let ControlRequestReply::DataflowInfo { descriptor, .. } = info_rx.await.unwrap().unwrap()
+    else {
+        panic!("expected DataflowInfo");
+    };
+    let info_env = descriptor.nodes[0].env.as_ref().unwrap();
+    assert_eq!(info_env["TOKEN"].to_string(), format!("${{{SECRET}}}"));
+    assert_eq!(info_env["PW"].to_string(), "p$ss");
+
+    // SAFETY: restores the unique var this test set above.
+    unsafe {
+        std::env::remove_var(SECRET);
+    }
+}
+
 #[test]
 fn persisted_record_preserves_yaml_only_user_config_losslessly() {
     let dataflow_id = DataflowId::from(Uuid::new_v4());
